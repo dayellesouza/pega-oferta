@@ -780,7 +780,7 @@ export default function FilaPage() {
                 Expirar ofertas não enviadas após
               </label>
               <select
-                value={config.expirar_ofertas_horas ?? 24}
+                value={config.expirar_ofertas_horas ?? 12}
                 onChange={(e) =>
                   setConfig({ ...config, expirar_ofertas_horas: Number(e.target.value) })
                 }

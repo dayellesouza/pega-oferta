@@ -1,8 +1,8 @@
-import { chegouNaLoja, converterLinkAfiliado, desencurtarUrl, linkComTagDoUsuario, linkDeLojaOficial } from "./afiliado";
-import { credenciaisShopee } from "./shopee-api";
+import { chegouNaLoja, converterLinkAfiliado, desencurtarUrl, fotoAlternativaProduto, linkComTagDoUsuario, linkDeLojaOficial } from "./afiliado";
+import { credenciaisShopee, fotoProdutoShopee } from "./shopee-api";
 import type { Marca } from "./db";
 import { getDbGrupos, MOTIVO_SEM_TAG, triarTodos } from "./grupos";
-import { urlDaLojaNaMensagem } from "./parser";
+import { extrairCupom, extrairPrecos, extrairTitulo, urlDaLojaNaMensagem } from "./parser";
 import { finalizarLinkAfiliado } from "./shopee-api";
 
 const MOTIVO_SEM_LINK = "Sem link oficial de loja";
@@ -33,7 +33,7 @@ export async function religarLinksSemLoja(): Promise<{ religadas: number; tentad
     const candidatas = (
       db
         .prepare(
-          `SELECT DISTINCT o.id, o.marca_id, o.url_original, o.url_afiliado, COALESCE(o.texto_original, '') AS texto
+          `SELECT DISTINCT o.id, o.marca_id, o.url_original, o.url_afiliado, o.titulo, o.preco, o.preco_antigo, o.desconto_pct, o.cupom, COALESCE(o.texto_original, '') AS texto
            FROM ofertas o JOIN grupo_esteira x ON x.oferta_id = o.id
            WHERE x.motivo IN (?, ?) AND x.manual = 0 AND o.exemplo = 0 AND o.status != 'descartada' AND o.criado_em >= ?
            ORDER BY o.criado_em DESC LIMIT 60`
@@ -43,6 +43,11 @@ export async function religarLinksSemLoja(): Promise<{ religadas: number; tentad
         marca_id: string;
         url_original: string;
         url_afiliado: string;
+        titulo: string;
+        preco: number;
+        preco_antigo: number | null;
+        desconto_pct: number | null;
+        cupom: string;
         texto: string;
       }>
     )
@@ -51,7 +56,9 @@ export async function religarLinksSemLoja(): Promise<{ religadas: number; tentad
 
     const marcaPorId = db.prepare("SELECT * FROM marcas WHERE id = ?");
     const primeiraMarca = db.prepare("SELECT * FROM marcas ORDER BY criado_em ASC LIMIT 1");
-    const atualizar = db.prepare("UPDATE ofertas SET url_original = ?, url_afiliado = ?, loja = ? WHERE id = ?");
+    const atualizar = db.prepare(
+      "UPDATE ofertas SET url_original = ?, url_afiliado = ?, loja = ?, titulo = ?, preco = ?, preco_antigo = ?, desconto_pct = ?, cupom = ? WHERE id = ?"
+    );
     const soltar = db.prepare("DELETE FROM grupo_esteira WHERE oferta_id = ? AND motivo IN (?, ?) AND manual = 0");
 
     let religadas = 0;
@@ -83,7 +90,21 @@ export async function religarLinksSemLoja(): Promise<{ religadas: number; tentad
       if (!linkDeLojaOficial(conv.urlAfiliado)) continue;
       // So devolve pra fila se agora o link sai com a tag dele (senao travaria de novo no envio)
       if (!linkComTagDoUsuario(conv.urlAfiliado, marca, { shopeeApiAtiva: Boolean(credenciaisShopee()), urlOriginal: loja })) continue;
-      atualizar.run(loja, conv.urlAfiliado, conv.loja, c.id);
+      // Relê preço/título/cupom do texto original: oferta de grupo espelhado pode ter
+      // entrado sem preço ("DE 39,42 / POR 24,58" sem R$) e com a chamada como título.
+      const relido = c.texto ? extrairPrecos(c.texto) : null;
+      const tituloRelido = c.texto ? extrairTitulo(c.texto) : "";
+      atualizar.run(
+        loja,
+        conv.urlAfiliado,
+        conv.loja,
+        tituloRelido && tituloRelido !== "Oferta sem titulo" ? tituloRelido : c.titulo,
+        relido && relido.preco > 0 ? relido.preco : c.preco,
+        relido && relido.preco > 0 ? relido.precoAntigo : c.preco_antigo,
+        relido && relido.preco > 0 ? relido.descontoPct : c.desconto_pct,
+        c.cupom || (c.texto ? extrairCupom(c.texto) : ""),
+        c.id
+      );
       soltar.run(c.id, MOTIVO_SEM_LINK, MOTIVO_SEM_TAG);
       religadas++;
     }
@@ -94,5 +115,49 @@ export async function religarLinksSemLoja(): Promise<{ religadas: number; tentad
     return { religadas, tentadas: candidatas.length };
   } finally {
     rodando = false;
+  }
+}
+
+const imagensTentadas = new Set<string>();
+let preenchendoImagens = false;
+
+/**
+ * Ofertas na fila sem foto (grupo espelhado: a pagina da loja bloqueia a leitura e a
+ * og:image vem vazia, entao o envio sai so texto). Busca a foto pelo ASIN (Amazon),
+ * pela vitrine do link meli.la (Mercado Livre) ou pela API da Shopee, 20 por rodada.
+ */
+export async function preencherImagensFaltantes(): Promise<{ preenchidas: number }> {
+  if (preenchendoImagens) return { preenchidas: 0 };
+  preenchendoImagens = true;
+  try {
+    const db = getDbGrupos();
+    const candidatas = (
+      db
+        .prepare(
+          `SELECT DISTINCT o.id, o.url_original, COALESCE(o.texto_original, '') AS texto
+           FROM ofertas o JOIN grupo_esteira x ON x.oferta_id = o.id
+           WHERE x.status = 'fila' AND o.status = 'nova' AND (o.imagem_url = '' OR o.imagem_url IS NULL)
+           ORDER BY o.criado_em DESC LIMIT 60`
+        )
+        .all() as Array<{ id: string; url_original: string; texto: string }>
+    )
+      .filter((c) => !imagensTentadas.has(c.id))
+      .slice(0, 20);
+    const atualizar = db.prepare("UPDATE ofertas SET imagem_url = ? WHERE id = ?");
+    let preenchidas = 0;
+    for (const c of candidatas) {
+      imagensTentadas.add(c.id);
+      const foto =
+        (await fotoAlternativaProduto(c.url_original, c.texto).catch(() => "")) ||
+        (await fotoProdutoShopee(c.url_original).catch(() => ""));
+      if (foto) {
+        atualizar.run(foto, c.id);
+        preenchidas++;
+      }
+    }
+    if (preenchidas) console.log(`[imagens] ${preenchidas} oferta(s) da fila ganharam foto`);
+    return { preenchidas };
+  } finally {
+    preenchendoImagens = false;
   }
 }

@@ -1,7 +1,7 @@
 // Rode com: npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { extrairPrecos } from "../src/lib/preco.ts";
+import { extrairPrecos, extrairBonusTroca, precoConsideraTroca, extrairCondicaoPagamento } from "../src/lib/preco.ts";
 
 /** [mensagem, preco, precoAntigo] */
 const casos = [
@@ -81,6 +81,23 @@ const casos = [
   ["Fone com frete para todo o Brasil R$ 99,90", 99.9, null],
   ["Fone com frete Full para todo o Brasil por R$ 99,90", 99.9, null],
 
+  // Grupo espelhado sem R$ (Viih Promos): "~DE 39,42~ | *POR 24,58*"
+  ["Downy 1,5L\n🔥 ~DE 39,42~ | *POR 24,58*", 24.58, 39.42],
+  ["Perfume\n🔥 ~DE 257~ | *POR 194,12*", 194.12, 257],
+  ["Perfume\n🔥 ~DE 599~ | *POR 246 no Pix*", 246, 599],
+  ["Short\n🔥 ~DE 79,99~ | *POR 29,90*", 29.9, 79.99],
+  ["Produto\n*POR 24,58*", 24.58, null],
+  ["Kit\\n*POR 35,99 (11,99 cada)*", 35.99, null],
+  ["Kit\\n*POR 42,65 no Pix*", 42.65, null],
+  ["Kit\\n*A PARTIR DE 26,99*", 26.99, null],
+  ["Kit\\n*POR 89,91 em 3x*", 89.91, null],
+  ["Leve de 2 por 1 hoje", 0, null],
+
+  // Bonus de troca nao e preco (relato Dayelle 18/12: S26 Ultra saiu "por R$ 1.500")
+  ["Celular R$ 4.349 Considerando plano de Troca\nResgate cupom + Troca (Recebe R$1500 Extra)", 4349, null],
+  ["Celular de R$ 5.999 por R$ 4.349 com bônus extra de R$ 500 na troca", 4349, 5999],
+  ["Celular R$ 4.349 + R$ 1.500 extra na troca", 4349, null],
+
   // Sem valor nenhum continua sem preco
   ["Fone com frete Full, corre!", 0, null],
 ];
@@ -92,3 +109,19 @@ for (const [mensagem, preco, precoAntigo] of casos) {
     assert.equal(r.precoAntigo, precoAntigo);
   });
 }
+
+test("bonus de troca e condicao sao lidos para replicar na mensagem", () => {
+  const texto = "Celular R$ 4.349 Considerando plano de Troca\nTroca (Recebe R$1500 Extra)";
+  assert.equal(extrairBonusTroca(texto), 1500);
+  assert.equal(precoConsideraTroca(texto), true);
+  assert.equal(extrairBonusTroca("Fone R$ 99,90 frete grátis"), null);
+  assert.equal(precoConsideraTroca("Fone R$ 99,90"), false);
+});
+
+test("condicao de pagamento e lida para replicar na mensagem", () => {
+  assert.deepEqual(extrairCondicaoPagamento("🔥 ~DE 109~ | *POR 51,42 no Pix*"), ["no Pix"]);
+  assert.deepEqual(extrairCondicaoPagamento("🚨 R$ 65\n💲 à vista"), ["à vista"]);
+  assert.deepEqual(extrairCondicaoPagamento("🚨 R$ 986\n💲 9x sem juros"), ["parcelado em até 9x sem juros"]);
+  assert.deepEqual(extrairCondicaoPagamento("🔥 *POR 239,99 em 6x*"), ["parcelado em até 6x"]);
+  assert.deepEqual(extrairCondicaoPagamento("Fone R$ 99,90 frete grátis"), []);
+});

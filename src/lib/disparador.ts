@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import {
   getConfigOperacao,
   getDb,
@@ -115,6 +117,22 @@ function segundosParaProximoEnvio(intervaloSeg: number): number {
   return falta > 0 ? Math.ceil(falta / 1000) : 0;
 }
 
+/**
+ * Foto reserva espelhada guardada em arquivo ("arquivo:fotos-espelho/<id>.jpg"):
+ * le de dados/ e devolve base64 p/ o servico de WhatsApp. "" = sem foto.
+ */
+function lerFotoArquivo(imagemUrl: string): string {
+  const m = /^arquivo:fotos-espelho\/([A-Za-z0-9_-]+\.(?:jpg|png|webp))$/.exec(imagemUrl || "");
+  if (!m) return "";
+  try {
+    const dadosDir = process.env.PEGA_DADOS_DIR?.trim() || path.join(process.cwd(), "dados");
+    const buf = fs.readFileSync(path.join(dadosDir, "fotos-espelho", m[1]));
+    return buf.length > 0 && buf.length <= 8 * 1024 * 1024 ? buf.toString("base64") : "";
+  } catch {
+    return "";
+  }
+}
+
 async function enviarParaConexao(
   conexao: Conexao,
   mensagem: string,
@@ -126,7 +144,7 @@ async function enviarParaConexao(
         return { ok: false, detalhe: "Token ou Chat ID do Telegram nao configurado." };
       }
       // Legenda de foto no Telegram vai ate 1024 caracteres: passou disso, manda so o texto.
-      const comFoto = Boolean(imagemUrl) && mensagem.length <= 1024;
+      const comFoto = /^https?:\/\//i.test(imagemUrl || "") && mensagem.length <= 1024;
       const enviarTelegram = async (markdown: boolean) => {
         const endpoint = `https://api.telegram.org/bot${conexao.token}/${comFoto ? "sendPhoto" : "sendMessage"}`;
         const body: Record<string, unknown> = comFoto
@@ -199,7 +217,14 @@ async function enviarParaConexao(
           "Content-Type": "application/json",
           ...cabecalhosWhatsapp(conexao.token),
         },
-        body: JSON.stringify({ destino: conexao.destino, texto: mensagem, imagem_url: imagemUrl }),
+        body: JSON.stringify({
+          destino: conexao.destino,
+          texto: mensagem,
+          // Foto reserva espelhada (arquivo local) vai em base64; foto da loja, por URL
+          ...(imagemUrl?.startsWith("arquivo:")
+            ? { imagem_base64: lerFotoArquivo(imagemUrl) }
+            : { imagem_url: imagemUrl }),
+        }),
       });
       if (!res.ok) {
         return { ok: false, detalhe: `Servico Baileys retornou HTTP ${res.status}.` };
@@ -512,7 +537,11 @@ export async function dispararOfertaEmGrupos(
           destino,
           texto: mensagemCanal,
           ...(opcoes.instancia ? { instancia: opcoes.instancia } : {}),
-          ...(oferta.imagem_url ? { imagem_url: oferta.imagem_url } : {}),
+          ...(oferta.imagem_url
+            ? oferta.imagem_url.startsWith("arquivo:")
+              ? { imagem_base64: lerFotoArquivo(oferta.imagem_url) }
+              : { imagem_url: oferta.imagem_url }
+            : {}),
         }),
       });
       const d = (await res.json().catch(() => ({}))) as { ok?: boolean; erro?: string };

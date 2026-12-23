@@ -104,7 +104,7 @@ const DEFAULT_CONFIG: ConfigOperacao = {
   limite_diario: 80,
   intervalo_segundos: 45,
   janela_dedup_horas: 24,
-  expirar_ofertas_horas: 24,
+  expirar_ofertas_horas: 12,
   horario_inicio: "08:00",
   horario_fim: "23:00",
   nome_vitrine: "Pega Oferta",

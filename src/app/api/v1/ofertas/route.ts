@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { NextResponse } from "next/server";
 import { gerarId, type Marca } from "@/lib/db";
 import { getDbV4 } from "@/lib/db-v4";
@@ -9,6 +11,27 @@ import { registrarPrecoHistorico } from "@/lib/db-v3";
 import { autenticarApiV1 } from "@/lib/api-tokens";
 
 export const dynamic = "force-dynamic";
+
+/** Valida (tamanho + assinatura) e guarda a foto reserva espelhada. "" = nao serve. */
+function guardarFotoReserva(id: string, base64: string): string {
+  try {
+    const buf = Buffer.from(base64.replace(/^data:image\/\w+;base64,/, ""), "base64");
+    if (buf.length < 2000 || buf.length > 8 * 1024 * 1024) return "";
+    let ext = "";
+    if (buf[0] === 0xff && buf[1] === 0xd8) ext = "jpg";
+    else if (buf[0] === 0x89 && buf[1] === 0x50) ext = "png";
+    else if (buf.subarray(0, 4).toString("latin1") === "RIFF" && buf.subarray(8, 12).toString("latin1") === "WEBP") ext = "webp";
+    if (!ext) return "";
+    const dadosDir = process.env.PEGA_DADOS_DIR?.trim() || path.join(process.cwd(), "dados");
+    const dir = path.join(dadosDir, "fotos-espelho");
+    fs.mkdirSync(dir, { recursive: true });
+    const nome = `${id}.${ext}`;
+    fs.writeFileSync(path.join(dir, nome), buf);
+    return `arquivo:fotos-espelho/${nome}`;
+  } catch {
+    return "";
+  }
+}
 
 export async function GET(req: Request) {
   if (!autenticarApiV1(req).ok) {
@@ -30,6 +53,8 @@ export async function POST(req: Request) {
     disparar?: boolean;
     origem_label?: string;
     imagem_url?: string;
+    /** Foto anexada na mensagem espelhada (base64): reserva, so se a loja nao der foto. */
+    imagem_base64_reserva?: string;
     criado_em?: string;
   };
 
@@ -48,15 +73,21 @@ export async function POST(req: Request) {
   }
 
   const origemLabel = (body.origem_label || "").trim() || "API / Extensao";
-  // Mensagem espelhada de grupo/canal: a foto que veio junto e a do grupo, nao a do produto
   const espelhada = /^(WhatsApp|Telegram) · /.test(origemLabel);
   const parseada = await parsearTextoOferta(body.texto, marca, espelhada);
-  if (jaExisteRecente(parseada.hash_dedup)) {
+  if (jaExisteRecente(parseada.hash_dedup, parseada.titulo, parseada.url_original)) {
     return NextResponse.json({ duplicada: true, parseada }, { status: 409 });
   }
 
   const id = gerarId("ofr");
-  const imagem = (espelhada ? "" : (body.imagem_url || "").trim()) || parseada.imagem_url;
+  // Foto da loja manda. A foto anexada na mensagem espelhada so entra como
+  // RESERVA, quando a loja nao entrega foto (Amazon/ML bloqueiam a leitura e
+  // a oferta saia so com texto): guarda em dados/fotos-espelho/ e referencia
+  // como "arquivo:fotos-espelho/<id>.jpg" (o disparador le e manda em base64).
+  let imagem = (espelhada ? "" : (body.imagem_url || "").trim()) || parseada.imagem_url;
+  if (!imagem && espelhada && body.imagem_base64_reserva) {
+    imagem = guardarFotoReserva(id, body.imagem_base64_reserva);
+  }
   const statusInicial = body.disparar ? "aprovada" : "nova";
 
   const criadoEm =

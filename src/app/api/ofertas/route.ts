@@ -78,7 +78,7 @@ export async function POST(req: Request) {
 
   const parseada = await parsearTextoOferta(body.texto, marca);
 
-  if (!body.forcar_duplicada && jaExisteRecente(parseada.hash_dedup)) {
+  if (!body.forcar_duplicada && jaExisteRecente(parseada.hash_dedup, parseada.titulo, parseada.url_original)) {
     return NextResponse.json(
       {
         erro: "Oferta repetida bloqueada pela deduplicacao.",

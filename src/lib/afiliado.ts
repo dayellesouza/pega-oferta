@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
+import { execFile } from "node:child_process";
 import { EnderecoBloqueado, fetchSeguro } from "./rede-segura";
+import { linkDoProdutoJersu } from "./jersu";
 import type { Marca } from "./db";
 
+export { chaveProdutoCanonico } from "./produto-canonico";
 export type LojaDetectada =
   | "amazon"
   | "mercadolivre"
@@ -137,6 +140,8 @@ export function chegouNaLoja(url: string): boolean {
     return false;
   }
   if (/\/(unsupported|error|captcha|login|signin)(\.html)?([/?#]|$)/i.test(caminho)) return false;
+  // Pagina de cupons nao e produto (mensagem traz link de cupom + "Link de compra").
+  if (/cupom/i.test(caminho)) return false;
   return true;
 }
 
@@ -158,6 +163,7 @@ async function abrir(url: string): Promise<{ status: number; local: string; html
       clearTimeout(timer);
       return { status: res.status, local: res.headers.get("location") || "", html };
     } catch (e) {
+      console.log(`[desencurtar] erro ao abrir ${url}: ${e instanceof Error ? e.message : e}`);
       if (e instanceof EnderecoBloqueado) return null;
       /* tenta mais uma vez */
     }
@@ -178,6 +184,12 @@ function proximoPuloNoHtml(html: string, base: string): string | null {
   if (refresh) return absoluto(refresh[1]);
   const js = html.match(/(?:window\.|document\.)?location(?:\.href)?\s*(?:=|\.replace\(|\.assign\()\s*["']([^"']+)["']/i);
   if (js && /^https?:|^\//i.test(js[1])) return absoluto(js[1]);
+  // Pagina intermediaria de grupo espelhado (ex.: roxgrupos.cloud/p/...): o botao da loja
+  // e o link rel="sponsored" ("/r/<id>"), que redireciona pra pagina do produto.
+  const sponsored =
+    html.match(/<a[^>]+href=["']([^"']+)["'][^>]+rel=["'][^"']*sponsored[^"']*["']/i) ||
+    html.match(/<a[^>]+rel=["'][^"']*sponsored[^"']*["'][^>]+href=["']([^"']+)["']/i);
+  if (sponsored) return absoluto(sponsored[1]);
   for (const re of [
     /<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i,
     /<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']/i,
@@ -233,6 +245,117 @@ export async function produtoDaVitrineML(urlVitrine: string): Promise<string | n
   return r?.html ? produtoDoHtmlDaVitrineML(r.html) : null;
 }
 
+/** A imagem existe de verdade? (placeholder de 1px da Amazon tem ~43 bytes) */
+async function imagemExiste(url: string): Promise<boolean> {
+  try {
+    const res = await fetchSeguro(url, {
+      redirect: "follow",
+      signal: AbortSignal.timeout(25000),
+      headers: { "User-Agent": UA_EXPANDIR, Accept: "image/*" },
+    });
+    if (!res.ok || !(res.headers.get("content-type") || "").startsWith("image/")) return false;
+    const bytes = (await res.arrayBuffer()).byteLength;
+    return bytes > 2000;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Foto do produto quando a pagina da loja nao entrega (Amazon joga robo pra captcha e o
+ * Mercado Livre pra verificacao de conta, entao og:image vem vazia):
+ * - Amazon: imagem oficial pelo ASIN (m.media-amazon.com/images/P/<ASIN>...), conferida.
+ * - Mercado Livre: foto do card "card-featured" da vitrine que o link meli.la abre.
+ */
+export async function fotoAlternativaProduto(urlLoja: string, textoOriginal = ""): Promise<string> {
+  const asin = (urlLoja || "").match(/\/(?:dp|gp\/product|gp\/aw\/d)\/([A-Z0-9]{10})/i)?.[1];
+  if (asin && detectarLoja(urlLoja) === "amazon") {
+    const foto = `https://m.media-amazon.com/images/P/${asin.toUpperCase()}.01._SCLZZZZZZZ_.jpg`;
+    if (await imagemExiste(foto)) return foto;
+  }
+
+  const candidatos = [
+    ...Array.from(textoOriginal.matchAll(/https?:\/\/(?:meli\.la|(?:www\.)?mercadoli[vb]re\.com(?:\.br)?\/(?:sec|social))\/[^\s<>()]+/gi)).map((m) => m[0]),
+    ...(ehVitrineML(urlLoja) ? [urlLoja] : []),
+  ];
+  for (const candidato of candidatos.slice(0, 2)) {
+    let atual = candidato;
+    for (let pulo = 0; pulo < 5; pulo++) {
+      const r = await abrir(atual);
+      if (!r) break;
+      if (r.status >= 300 && r.status < 400 && r.local) {
+        try {
+          atual = new URL(r.local, atual).toString();
+        } catch {
+          break;
+        }
+        continue;
+      }
+      if (!r.html) break;
+      const html = r.html.replace(/\\u002F/gi, "/");
+      const inicio = html.indexOf('"id":"card-featured"');
+      if (inicio < 0) break;
+      const trecho = html.slice(inicio, inicio + 40000);
+      const pic = trecho.match(/"pictures":\{"scale":"[^"]*","pictures":\[\{"id":"([\w-]+)"/);
+      if (!pic) break;
+      // .jpg, nao .webp: o upload de thumbnail do WhatsApp recusa webp ("Media upload failed")
+      const foto = `https://http2.mlstatic.com/D_NQ_NP_2X_${pic[1]}-V.jpg`;
+      if (await imagemExiste(foto)) return foto;
+      break;
+    }
+  }
+  return "";
+}
+
+/**
+ * Pagina de produto do Jersu (jersu.com.br/produto/<id>, destino do encurtador
+ * oferta.jersuindica.com) e um app JS sem o link da loja no HTML; o link fica na
+ * API publica do proprio site. Busca ele e devolve pra seguir o caminho normal.
+ */
+// O fetch do processo do painel pendura nos hosts do Jersu (timeout mesmo com proxy,
+// enquanto curl/node solto respondem em ~1s). So pra esses hosts, busca via curl,
+// com URL montada aqui a partir de id/codigo validados (nada de entrada livre).
+function curlTexto(args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile("curl", args, { timeout: 25000, maxBuffer: 600_000 }, (erro, stdout) => {
+      if (erro) reject(erro);
+      else resolve(stdout);
+    });
+  });
+}
+
+async function linkDaLojaViaJersu(url: string): Promise<string | null> {
+  const m = url.match(/^https?:\/\/(?:www\.)?jersu\.com\.br\/produto\/(\d+)/i);
+  if (!m) return null;
+  try {
+    const json = await curlTexto([
+      "-s", "-m", "20", "-H", "Accept: application/json",
+      `https://jersu.com.br/api-indica/api/product/entrepreneur/${m[1]}`,
+    ]);
+    const link = linkDoProdutoJersu(json.slice(0, 500_000));
+    console.log(`[jersu] produto ${m[1]} -> ${link || "sem link da loja"}`);
+    return link;
+  } catch (e) {
+    console.log(`[jersu] falha ao buscar produto ${m[1]}: ${e instanceof Error ? e.message : e}`);
+    return null;
+  }
+}
+
+/** Encurtador oferta.jersuindica.com/<codigo> -> jersu.com.br/produto/<id> (via curl, idem). */
+async function destinoEncurtadorJersu(url: string): Promise<string | null> {
+  const m = url.match(/^https?:\/\/oferta\.jersuindica\.com\/([A-Za-z0-9_-]+)/i);
+  if (!m) return null;
+  try {
+    const cabecalhos = await curlTexto(["-sI", "-m", "20", `https://oferta.jersuindica.com/${m[1]}`]);
+    const local = cabecalhos.match(/^location:\s*(\S+)/im)?.[1];
+    console.log(`[jersu] encurtador ${m[1]} -> ${local || "sem destino"}`);
+    return local || null;
+  } catch (e) {
+    console.log(`[jersu] encurtador nao abriu ${m[1]}: ${e instanceof Error ? e.message : e}`);
+    return null;
+  }
+}
+
 /**
  * Do link que chegou (encurtador de qualquer tipo, redirecionador, vitrine, link de afiliado de
  * outra pessoa) ate a pagina da loja. Nao depende de lista de encurtadores: segue pulo a pulo
@@ -247,8 +370,23 @@ export async function desencurtarUrl(urlInicial: string): Promise<string> {
     if (chegouNaLoja(atual)) return atual;
     if (vistos.has(atual)) return atual;
     vistos.add(atual);
+    const viaJersu = await linkDaLojaViaJersu(atual);
+    if (viaJersu) {
+      atual = viaJersu;
+      continue;
+    }
+    if (/(^|\.)jersuindica\.com$/i.test(hostDoLink(atual))) {
+      const destino = await destinoEncurtadorJersu(atual);
+      if (!destino) return atual;
+      atual = destino;
+      continue;
+    }
     const r = await abrir(atual);
-    if (!r) return atual;
+    if (!r) {
+      console.log(`[desencurtar] nao abriu: ${atual}`);
+      return atual;
+    }
+    console.log(`[desencurtar] ${atual} -> status ${r.status}${r.local ? ` local ${r.local}` : ""}`);
     if (r.status >= 300 && r.status < 400 && r.local) {
       try {
         atual = new URL(r.local, atual).toString();

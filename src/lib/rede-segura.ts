@@ -1,5 +1,18 @@
 import { lookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
+import { ProxyAgent, fetch as fetchUndici } from "undici";
+
+// O fetch do Next nao usa o proxy do ambiente (NODE_USE_ENV_PROXY) e tenta conectar
+// direto no IP fake do DNS, o que pendura em alguns hosts (ex.: jersu.com.br).
+// Com proxy configurado, usa o undici com ProxyAgent explicito.
+const proxySaida =
+  process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY;
+const agenteProxy = proxySaida ? new ProxyAgent(proxySaida) : null;
+
+function fetchComProxy(url: string, init: RequestInit): Promise<Response> {
+  if (!agenteProxy) return fetch(url, init);
+  return fetchUndici(url, { ...init, dispatcher: agenteProxy } as Parameters<typeof fetchUndici>[1]) as unknown as Promise<Response>;
+}
 
 /**
  * Links que chegam de mensagens/fontes sao abertos pelo servidor (desencurtar, pegar foto/titulo).
@@ -80,7 +93,24 @@ export async function urlPublica(url: string): Promise<boolean> {
   if (isIP(host)) return !ipPrivado(host);
   try {
     const ips = await lookup(host, { all: true, verbatim: true });
-    return ips.length > 0 && ips.every((r) => !ipPrivado(r.address));
+    if (ips.length > 0 && ips.every((r) => !ipPrivado(r.address))) return true;
+    // Ambiente com proxy de saida e DNS "fake" (198.18.0.0/15): o DNS local devolve
+    // um IP de benchmark para qualquer host publico e quem resolve/conecta de verdade
+    // e o proxy. So libera dominios explicitamente listados em PEGA_HOSTS_PROXY_DNS,
+    // nunca IP literal nem host fora da lista.
+    const proxy = process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY;
+    const permitidos = (process.env.PEGA_HOSTS_PROXY_DNS || "")
+      .split(",")
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean);
+    const hostPermitido = permitidos.some((h) => host === h || host.endsWith(`.${h}`));
+    const soFakeDns =
+      ips.length > 0 &&
+      ips.every((r) => {
+        const partes = r.address.split(".").map(Number);
+        return partes.length === 4 && partes[0] === 198 && (partes[1] === 18 || partes[1] === 19);
+      });
+    return Boolean(proxy && hostPermitido && soFakeDns);
   } catch {
     return false;
   }
@@ -105,7 +135,7 @@ export async function fetchSeguro(
   let atual = url;
   for (let pulo = 0; ; pulo++) {
     if (!(await urlPublica(atual))) throw new EnderecoBloqueado(atual);
-    const res = await fetch(atual, { ...init, redirect: "manual" });
+    const res = await fetchComProxy(atual, { ...init, redirect: "manual", cache: "no-store" } as RequestInit);
     const local = res.headers.get("location");
     if (!seguir || res.status < 300 || res.status >= 400 || !local) return res;
     if (pulo >= maxPulos) throw new Error("Redirecionamentos demais.");

@@ -1,6 +1,6 @@
 import { tickPilotoAutomatico } from "./lib/automacao";
 import { getDbGrupos, rodadaDeEnvios } from "./lib/grupos";
-import { religarLinksSemLoja } from "./lib/religar-links";
+import { preencherImagensFaltantes, religarLinksSemLoja } from "./lib/religar-links";
 
 // Prepara grupos/nichos e liga as fontes por nicho na primeira vez
 try {
@@ -37,5 +37,6 @@ if (!g.__enviosTimer) {
 if (!g.__linksTimer) {
   g.__linksTimer = setInterval(() => {
     religarLinksSemLoja().catch(() => {});
+    preencherImagensFaltantes().catch(() => {});
   }, 60_000);
 }

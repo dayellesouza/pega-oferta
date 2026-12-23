@@ -1,6 +1,7 @@
 import {
   converterLinkAfiliado,
   desencurtarUrl,
+  fotoAlternativaProduto,
   extrairHashDedup,
   formatarMoeda,
   chegouNaLoja,
@@ -11,7 +12,8 @@ import type { Marca } from "./db";
 import { extrairMetadadosUrl } from "./scraper-og";
 import { finalizarLinkAfiliado, fotoProdutoShopee } from "./shopee-api";
 import { extrairFotoProdutoMercadoLivre } from "./mercado-livre";
-import { extrairPrecos } from "./preco";
+import { extrairPrecos, extrairBonusTroca, precoConsideraTroca, extrairCondicaoPagamento } from "./preco";
+import { ehChamadaCaixaAlta } from "./titulo";
 
 export { extrairPrecos };
 
@@ -113,7 +115,13 @@ export function extrairUrl(texto: string): string {
 
 /** Abre os links da mensagem (ate 4) e fica com o primeiro que chega numa loja oficial. */
 export async function urlDaLojaNaMensagem(texto: string): Promise<{ encontrada: string; expandida: string }> {
-  const urls = extrairUrls(texto).slice(0, 4);
+  // "Link de compra" vem antes de link de cupom/resgate na ordem de tentativa.
+  const urls = extrairUrls(texto)
+    .slice(0, 4)
+    .sort((a, b) => {
+      const compra = (u: string) => (/link de compra:?\s*\n?\s*$/i.test(texto.slice(0, texto.indexOf(u))) ? 0 : 1);
+      return compra(a) - compra(b);
+    });
   let primeiro = { encontrada: urls[0] || "", expandida: "" };
   for (const u of urls) {
     const exp = await desencurtarUrl(u);
@@ -158,6 +166,28 @@ function limparUrlPlaceholder(urlStr: string): string {
 }
 
 export function extrairTitulo(texto: string): string {
+  // Grupo espelhado (ex.: Viih Promos): a 1a linha e a chamada ("SUAS ROUPAS
+  // EXTREMAMENTE CHEIROSAS") e o produto vem em negrito na linha seguinte
+  // ("*Downy Amaciante Concentrado 1,5L*"). Prefere o negrito que nao e preco/cupom.
+  const negritos: string[] = [];
+  for (const m of texto.matchAll(/\*([^*\n]{10,220})\*/g)) {
+    const negrito = limparTituloOferta(m[1].replace(/https?:\/\/\S+/gi, ""));
+    if (
+      negrito.length >= 10 &&
+      !/^(de|por)\b/i.test(negrito) &&
+      !/\b(de|por)\s+[\d.,]+\b/i.test(negrito) &&
+      !/cupom/i.test(negrito) &&
+      !/^(link de compra|resgate|compre aqui)/i.test(negrito) &&
+      /[a-zà-ÿ]{3}/i.test(negrito)
+    ) {
+      negritos.push(negrito);
+    }
+  }
+  // Jersu: 1a linha e chamada em caixa alta ("VALE MUITO A PENA") e o produto
+  // vem no negrito seguinte. Prefere negrito que nao seja chamada generica.
+  const produto = negritos.find((n) => !ehChamadaCaixaAlta(n)) || negritos[0];
+  if (produto) return produto.slice(0, 140);
+
   const linhas = texto
     .split(/\r?\n/)
     .map((l) => limparTituloOferta(l.replace(/https?:\/\/\S+/gi, "")))
@@ -197,6 +227,7 @@ export function formatarMensagemOferta(
     cupom: string;
     url_afiliado: string;
     imagem_url: string;
+    texto_original?: string;
   },
   template: string,
   extras?: { marca?: string; vitrine?: string }
@@ -222,6 +253,22 @@ export function formatarMensagemOferta(
     blocoPreco = `Por *${formatarMoeda(oferta.preco)}*`;
   }
 
+  // Bonus/condicao de troca da mensagem original: replica como observacao,
+  // para o valor nao virar preco nem a condicao se perder no envio.
+  const textoOriginal = oferta.texto_original || "";
+  const bonusTroca = textoOriginal ? extrairBonusTroca(textoOriginal) : null;
+  const blocoObservacao = bonusTroca
+    ? `♻️ Com troca: recebe ${formatarMoeda(bonusTroca)} extra`
+    : textoOriginal && precoConsideraTroca(textoOriginal)
+      ? "♻️ Preço considerando troca"
+      : "";
+  const condicoesPagamento = textoOriginal ? extrairCondicaoPagamento(textoOriginal) : [];
+  const blocoPagamento = condicoesPagamento.length
+    ? `💳 Preço ${condicoesPagamento.join(" ou ")}`
+    : "";
+  const observacoes = [blocoObservacao, blocoPagamento].filter(Boolean);
+  if (observacoes.length && blocoPreco) blocoPreco = `${blocoPreco}\n${observacoes.join("\n")}`;
+
   const blocoCupom = oferta.cupom ? `🏷️ Cupom: \`${oferta.cupom}\`` : "";
   const tituloLimpo = limparTituloOferta(oferta.titulo) || oferta.titulo;
   const linkLimpo = limparUrlPlaceholder(oferta.url_afiliado);
@@ -238,6 +285,7 @@ export function formatarMensagemOferta(
     "{{link}}": linkLimpo,
     "{{bloco_preco}}": blocoPreco,
     "{{bloco_cupom}}": blocoCupom,
+    "{{bloco_observacao}}": blocoObservacao,
     "{{marca}}": extras?.marca || "",
     "{{vitrine}}": extras?.vitrine || "",
   };
@@ -277,6 +325,10 @@ export async function parsearTextoOferta(
       (await extrairFotoProdutoMercadoLivre(urlExpandida).catch(() => "")) ||
       (await fotoProdutoShopee(urlExpandida).catch(() => ""));
   }
+  // Amazon/ML bloqueiam a leitura da pagina (captcha/verificacao): foto pelo ASIN ou pela vitrine
+  if (urlExpandida && !meta.imagemUrl) {
+    meta.imagemUrl = await fotoAlternativaProduto(urlExpandida, textoBruto).catch(() => "");
+  }
   const { preco, precoAntigo, descontoPct } = extrairPrecos(textoBruto);
   const cupom = extrairCupom(textoBruto);
   const tituloExtraido = extrairTitulo(textoBruto);
@@ -296,6 +348,7 @@ export async function parsearTextoOferta(
       preco_antigo: precoAntigo,
       desconto_pct: descontoPct,
       cupom,
+      texto_original: textoBruto,
       url_afiliado: conv.urlAfiliado || urlEncontrada,
     imagem_url: meta.imagemUrl,
     },

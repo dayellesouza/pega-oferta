@@ -37,9 +37,22 @@ export function notaOferta(o: DadosNota): Nota {
     { nome: "Desconto", pontos: Math.round((Math.min(desconto, 60) / 60) * 50), max: 50 },
     { nome: "Preço antigo confirmado", pontos: o.preco_antigo && o.preco > 0 && o.preco_antigo > o.preco ? 10 : 0, max: 10 },
     { nome: "Cupom", pontos: (o.cupom || "").trim() ? 10 : 0, max: 10 },
-    { nome: "Foto", pontos: /^https:\/\//i.test(o.imagem_url || "") ? 10 : 0, max: 10 },
+    { nome: "Foto", pontos: /^(https:\/\/|arquivo:)/i.test(o.imagem_url || "") ? 10 : 0, max: 10 },
     { nome: "Loja", pontos: LOJAS_GRANDES.has(o.loja) ? 10 : LOJAS_MEDIAS.has(o.loja) ? 5 : 0, max: 10 },
     { nome: "Título claro", pontos: titulo.length >= 15 && titulo.length <= 140 ? 10 : 0, max: 10 },
   ];
   return { nota: Math.min(100, partes.reduce((t, p) => t + p.pontos, 0)), partes };
+}
+
+/**
+ * Nota para ordenar a fila: qualidade com penalidade por idade.
+ * Fresca (ate 2h) nao perde nada; 2-6h perde 10; 6-12h perde 25.
+ * Acima de 12h a expiracao da fila tira a oferta, entao aqui ela fica no fim.
+ */
+export function notaAjustadaFila(nota: number, idadeHoras: number): number {
+  const idade = Number.isFinite(idadeHoras) && idadeHoras > 0 ? idadeHoras : 0;
+  if (idade <= 2) return nota;
+  if (idade <= 6) return nota - 10;
+  if (idade <= 12) return nota - 25;
+  return -1;
 }

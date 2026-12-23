@@ -2,13 +2,14 @@ import { gerarId, getConfigOperacao, expirarOfertasAntigas } from "./db";
 import { getDbV4, salvarConfigAutomacao } from "./db-v4";
 import { FONTES_GERAIS, NICHOS, NICHOS_POR_ID, classificarNichos, lerListaNichos } from "./nichos";
 import { dentroDaJanela, dispararOfertaEmGrupos, inicioDoDiaISO } from "./disparador";
-import { notaOferta, type DadosNota } from "./nota-oferta";
+import { notaAjustadaFila, notaOferta, type DadosNota } from "./nota-oferta";
 import { lerRegrasRedes, type RegrasRedes } from "./regras-redes";
 
 /** Canais das outras redes entram na esteira como "buffer:<id do canal>" (ver lib/buffer). */
 const PREFIXO_REDE = "buffer:";
-import { detectarLoja, ehLojaOficial, linkDeLojaOficial, type LojaOficial } from "./afiliado";
+import { chaveProdutoCanonico, detectarLoja, ehLojaOficial, linkDeLojaOficial, type LojaOficial } from "./afiliado";
 import { formatarMensagemOferta } from "./parser";
+import { ehMensagemDeCupons } from "./cupons";
 
 /** manual: a fila do grupo enche sozinha e voce manda. auto: manda sozinho no ritmo do grupo. */
 export type ModoGrupo = "manual" | "auto";
@@ -397,6 +398,7 @@ interface OfertaTriagem {
   cupom: string;
   url_afiliado: string;
   nichos: string | null;
+  origem_label?: string | null;
 }
 
 /** Motivo de quando o link nao leva a tag do usuario (ver religar-links). */
@@ -424,8 +426,21 @@ export function motivoDescarte(g: GrupoAuto, o: OfertaTriagem, regras?: RegrasRe
     if (!daOferta.some((n) => g.nichos.includes(n))) return "Fora do nicho do grupo";
   }
   if (!(o.preco > 0) && !o.cupom) return "Sem preço";
+  // Mensagem so de cupons nao e produto: os valores sao limites dos cupons e
+  // viram preco/desconto inventados (ex.: "Cupons Mercado Livre" de R$80 por R$30).
+  if (ehMensagemDeCupons(o.titulo || "")) return "Mensagem de cupons (sem produto)";
   const desconto = Number(o.desconto_pct) || 0;
-  if (g.desconto_min > 0 && desconto < g.desconto_min) return `Desconto ${desconto}% (mínimo ${g.desconto_min}%)`;
+  // Fila de excecao (pedido da Dayelle 19/12): oferta espelhada com preco mas sem
+  // desconto calculavel (mensagem traz um preco so, ex.: JersuOfertas) entra na fila
+  // mesmo abaixo do minimo; a nota baixa deixa ela atras das com desconto na ordem
+  // hibrida, preenchendo os buracos. Guardas: cupom/gift card e valor por unidade.
+  const espelhadaSemDesconto =
+    o.desconto_pct == null &&
+    o.preco >= 2 &&
+    /^WhatsApp\s*·/.test(o.origem_label || "") &&
+    !/\b(cupons?|gift\s*card|vale[- ]presente)\b/i.test(o.titulo || "");
+  if (g.desconto_min > 0 && desconto < g.desconto_min && !espelhadaSemDesconto)
+    return `Desconto ${desconto}% (mínimo ${g.desconto_min}%)`;
   if (g.preco_min > 0 && o.preco < g.preco_min) return `Abaixo de R$ ${g.preco_min}`;
   if (g.preco_max > 0 && o.preco > g.preco_max) return `Acima de R$ ${g.preco_max}`;
   if (regras && regras.nota_min > 0) {
@@ -443,7 +458,7 @@ export function triarGrupo(jid: string): { fila: number; descartadas: number } {
   classificarOfertasPendentes();
   const novas = db
     .prepare(
-      `SELECT o.id, o.titulo, o.loja, o.preco, o.preco_antigo, o.imagem_url, o.desconto_pct, o.cupom, o.url_afiliado, o.nichos
+      `SELECT o.id, o.titulo, o.loja, o.preco, o.preco_antigo, o.imagem_url, o.desconto_pct, o.cupom, o.url_afiliado, o.nichos, o.origem_label
        FROM ofertas o
        WHERE o.exemplo = 0 AND o.status != 'descartada'
          AND NOT EXISTS (SELECT 1 FROM grupo_esteira x WHERE x.jid = ? AND x.oferta_id = o.id)`
@@ -605,6 +620,43 @@ async function enviarUma(
       )
       .run(g.jid, ofertaId, status, motivo, agora, agora);
 
+  // Trava anti-duplicada no envio: o mesmo produto (ASIN/MLB/item) vindo de outra fonte
+  // nao sai de novo pro mesmo grupo dentro da janela de dedup, mesmo se ja estava na fila.
+  const oferta = db
+    .prepare("SELECT hash_dedup, url_original, url_afiliado FROM ofertas WHERE id = ?")
+    .get(ofertaId) as { hash_dedup: string; url_original: string; url_afiliado: string } | undefined;
+  const canonica = oferta
+    ? chaveProdutoCanonico(oferta.hash_dedup, oferta.url_original) ||
+      chaveProdutoCanonico(oferta.hash_dedup, oferta.url_afiliado)
+    : "";
+  if (canonica) {
+    const janelaHoras = Math.max(24, Number(getConfigOperacao().janela_dedup_horas) || 24);
+    const desdeIso = new Date(Date.now() - janelaHoras * 3600_000).toISOString();
+    const idProduto = canonica.split(":")[1];
+    const anteriores = db
+      .prepare(
+        `SELECT o.hash_dedup, o.url_original, o.url_afiliado
+         FROM envios e JOIN ofertas o ON o.id = e.oferta_id
+         WHERE e.destino = ? AND e.status IN ('enviado', 'simulado') AND e.criado_em >= ?
+           AND e.oferta_id != ? AND (o.hash_dedup = ? OR o.url_original LIKE ? OR o.url_afiliado LIKE ?)
+         LIMIT 50`
+      )
+      .all(g.jid, desdeIso, ofertaId, canonica, `%${idProduto}%`, `%${idProduto}%`) as Array<{
+      hash_dedup: string;
+      url_original: string;
+      url_afiliado: string;
+    }>;
+    const duplicada = anteriores.some(
+      (a) =>
+        chaveProdutoCanonico(a.hash_dedup, a.url_original) === canonica ||
+        chaveProdutoCanonico(a.hash_dedup, a.url_afiliado) === canonica
+    );
+    if (duplicada) {
+      marcar("descartada", "Duplicada: mesmo produto ja enviado ao grupo");
+      return { ok: false, parar: false, detalhe: "Duplicada descartada (mesmo produto ja enviado)." };
+    }
+  }
+
   // Mesmo caminho no modo teste e no de verdade: confere link e tag, aplica as travas e,
   // no modo teste, so registra como simulado.
   const r = await dispararOfertaEmGrupos(ofertaId, [g.jid], { instancia: g.instancia || undefined });
@@ -631,19 +683,27 @@ async function enviarUma(
   return { ok: false, parar: true, detalhe, esperando: RE_ESPERA_INTERVALO.test(detalhe) };
 }
 
-/** Nas outras redes sai a melhor nota da fila, nao a mais nova (empate: a mais nova). */
+/**
+ * Fila hibrida: sai a melhor nota ajustada pelo frescor, nao simplesmente a mais nova
+ * nem o maior desconto (que pode estar velho ou inflado). Empate: maior nota, depois a mais nova.
+ */
 function melhoresDaFila(jid: string, desde: string, quantidade: number): string[] {
   const fila = getDbGrupos()
     .prepare(
       `SELECT o.id, o.titulo, o.loja, o.preco, o.preco_antigo, o.desconto_pct, o.cupom, o.imagem_url, o.criado_em
        FROM grupo_esteira x JOIN ofertas o ON o.id = x.oferta_id
        WHERE x.jid = ? AND x.status = 'fila' AND o.status != 'descartada' AND o.criado_em >= ?
-       ORDER BY o.criado_em DESC LIMIT 300`
+       ORDER BY o.criado_em DESC LIMIT 1000`
     )
     .all(jid, desde) as unknown as Array<DadosNota & { id: string; criado_em: string }>;
+  const agora = Date.now();
   return fila
-    .map((o) => ({ id: o.id, nota: notaOferta(o).nota, criado_em: o.criado_em }))
-    .sort((a, b) => b.nota - a.nota || b.criado_em.localeCompare(a.criado_em))
+    .map((o) => {
+      const nota = notaOferta(o).nota;
+      const idadeHoras = (agora - new Date(o.criado_em).getTime()) / 3600_000;
+      return { id: o.id, nota, ajustada: notaAjustadaFila(nota, idadeHoras), criado_em: o.criado_em };
+    })
+    .sort((a, b) => b.ajustada - a.ajustada || b.nota - a.nota || b.criado_em.localeCompare(a.criado_em))
     .slice(0, quantidade)
     .map((o) => o.id);
 }
@@ -675,23 +735,12 @@ export async function enviarDoGrupo(
   const horas = Number(getConfigOperacao().expirar_ofertas_horas) || 0;
   const desde = horas > 0 ? new Date(Date.now() - horas * 3600_000).toISOString() : "";
   const quantidade = Math.max(1, opcoes.quantidade ?? g.por_ciclo);
-  const ids = opcoes.ofertaId
-    ? [opcoes.ofertaId]
-    : ehDestinoRede(jid)
-      ? melhoresDaFila(jid, desde, quantidade)
-      : (
-        db
-          .prepare(
-            `SELECT x.oferta_id FROM grupo_esteira x JOIN ofertas o ON o.id = x.oferta_id
-             WHERE x.jid = ? AND x.status = 'fila' AND o.status != 'descartada' AND o.criado_em >= ?
-             ORDER BY o.criado_em DESC LIMIT ?`
-          )
-          .all(jid, desde, quantidade) as Array<{ oferta_id: string }>
-      ).map((r) => r.oferta_id);
+  const ids = opcoes.ofertaId ? [opcoes.ofertaId] : melhoresDaFila(jid, desde, quantidade + 10);
   let enviadas = 0;
   let esperando = false;
   let detalhe = ids.length ? "" : "A fila desse grupo está vazia.";
   for (const id of ids) {
+    if (enviadas >= quantidade) break;
     const r = await enviarUma(g, id);
     if (r.ok) enviadas++;
     detalhe = r.detalhe;

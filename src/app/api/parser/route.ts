@@ -21,6 +21,6 @@ export async function POST(req: Request) {
   }
 
   const parseada = await parsearTextoOferta(body.texto, marca);
-  const duplicada = jaExisteRecente(parseada.hash_dedup);
+  const duplicada = jaExisteRecente(parseada.hash_dedup, parseada.titulo, parseada.url_original);
   return NextResponse.json({ parseada, duplicada });
 }

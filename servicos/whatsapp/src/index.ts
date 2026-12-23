@@ -23,14 +23,25 @@ import fsSync from "node:fs";
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  downloadContentFromMessage,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
+  generateMessageID,
   isJidGroup,
+  prepareWAMessageMedia,
   S_WHATSAPP_NET,
   useMultiFileAuthState,
   type WASocket,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import QRCode from "qrcode";
+import { HttpsProxyAgent } from "https-proxy-agent";
+
+// Ambiente atras de proxy de saida (https_proxy): o WebSocket do WhatsApp precisa
+// passar pelo proxy, senao a conexao cai antes de gerar o QR.
+const PROXY_SAIDA =
+  process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY || "";
+const agenteProxy = PROXY_SAIDA ? new HttpsProxyAgent(PROXY_SAIDA) : undefined;
 
 const HOST = process.env.WHATSAPP_HOST || "127.0.0.1";
 const PORT = Number(process.env.WHATSAPP_PORT) || 4320;
@@ -136,6 +147,8 @@ interface MsgCache {
   jid: string;
   texto: string;
   timestampMs: number;
+  /** Foto anexada na mensagem espelhada (base64), reserva p/ quando a loja nao entrega foto. */
+  fotoBase64?: string;
 }
 
 const logger = pino({ level: "silent" });
@@ -244,6 +257,71 @@ function extrairTextoMsg(msg: { message?: Record<string, unknown> | null }): str
   ).trim();
 }
 
+/**
+ * Baixa a foto anexada na mensagem de grupo espelhado. Ela vai como RESERVA:
+ * o painel so usa se a pagina da loja nao entregar a foto do produto
+ * (Amazon/ML bloqueiam a leitura e a oferta saia so com texto).
+ */
+async function extrairFotoMsg(msg: { message?: Record<string, unknown> | null }): Promise<string | undefined> {
+  const m = msg.message as
+    | {
+        imageMessage?: unknown;
+        extendedTextMessage?: {
+          jpegThumbnail?: Buffer | Uint8Array | string;
+          thumbnailDirectPath?: string;
+          mediaKey?: Buffer | Uint8Array;
+        };
+      }
+    | null
+    | undefined;
+  const valida = (buf: Buffer | null | undefined, origem: string): string | undefined => {
+    if (!buf || buf.length < 2000 || buf.length > 8 * 1024 * 1024) return undefined;
+    console.log(`[espelho] foto reserva da mensagem (${origem}, ${buf.length} bytes)`);
+    return buf.toString("base64");
+  };
+  try {
+    if (m?.imageMessage) {
+      const buf = await comPrazo(
+        downloadMediaMessage(msg as never, "buffer", {}),
+        30_000,
+        "download da foto espelhada demorou demais",
+      );
+      return valida(buf, "foto anexada");
+    }
+    // Grupo de promocoes costuma mandar preview de link: a foto grande fica no
+    // thumbnailDirectPath (thumbnail-link) e a miniatura no jpegThumbnail.
+    const ext = m?.extendedTextMessage;
+    if (ext?.thumbnailDirectPath && ext.mediaKey) {
+      try {
+        const stream = await comPrazo(
+          downloadContentFromMessage(
+            { directPath: ext.thumbnailDirectPath, mediaKey: Buffer.from(ext.mediaKey as Uint8Array) },
+            "thumbnail-link" as never,
+          ),
+          30_000,
+          "download do preview espelhado demorou demais",
+        );
+        const partes: Buffer[] = [];
+        for await (const parte of stream) partes.push(Buffer.from(parte as Buffer));
+        const foto = valida(Buffer.concat(partes), "preview do link");
+        if (foto) return foto;
+      } catch {
+        /* cai para a miniatura */
+      }
+    }
+    if (ext?.jpegThumbnail) {
+      const buf =
+        typeof ext.jpegThumbnail === "string"
+          ? Buffer.from(ext.jpegThumbnail, "base64")
+          : Buffer.from(ext.jpegThumbnail as Uint8Array);
+      return valida(buf, "miniatura do preview");
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 function extrairTimestampMs(raw: unknown): number {
   if (typeof raw === "number" && raw > 0) return raw > 1e12 ? raw : raw * 1000;
   if (typeof raw === "bigint") {
@@ -305,6 +383,8 @@ async function processarMensagemGrupoEspelhado(item: MsgCache) {
         disparar: false,
         origem_label: origemLabel,
         criado_em: criadoEm,
+        // Foto anexada na mensagem espelhada: reserva, so se a loja nao der foto
+        ...(item.fotoBase64 ? { imagem_base64_reserva: item.fotoBase64 } : {}),
       }),
     }).catch(() => {});
   }
@@ -591,9 +671,10 @@ async function conectarInstancia(id = "principal", nome?: string) {
       ...(version ? { version } : {}),
       auth: state,
       logger,
-      browser: Browsers.macOS(`pega-oferta-${inst.id}`),
+      browser: Browsers.ubuntu("Chrome"),
       markOnlineOnConnect: false,
       syncFullHistory: false,
+      ...(agenteProxy ? { agent: agenteProxy, fetchAgent: agenteProxy } : {}),
     });
     inst.sock = s;
     inst.estado = "reconectando";
@@ -681,6 +762,9 @@ async function conectarInstancia(id = "principal", nome?: string) {
           jid,
           texto,
           timestampMs: extrairTimestampMs(msg.messageTimestamp),
+          fotoBase64: gruposEspelhados.has(jid)
+            ? await extrairFotoMsg(msg as { message?: Record<string, unknown> | null })
+            : undefined,
         };
         guardarNoHistorico(item);
         if (gruposEspelhados.has(jid)) {
@@ -721,6 +805,9 @@ async function conectarInstancia(id = "principal", nome?: string) {
           jid,
           texto,
           timestampMs: extrairTimestampMs(msg.messageTimestamp),
+          fotoBase64: gruposEspelhados.has(jid)
+            ? await extrairFotoMsg(msg as { message?: Record<string, unknown> | null })
+            : undefined,
         };
         guardarNoHistorico(item);
         if (gruposEspelhados.has(jid)) {
@@ -815,18 +902,33 @@ async function urlPublica(url: string): Promise<boolean> {
   if (isIP(host)) return !ipPrivado(host);
   try {
     const ips = await lookup(host, { all: true, verbatim: true });
-    return ips.length > 0 && ips.every((r) => !ipPrivado(r.address));
+    if (ips.length > 0 && ips.every((r) => !ipPrivado(r.address))) return true;
+    // Atras de proxy de saida com DNS falso (198.18.0.0/15), hosts publicos da
+    // lista PEGA_HOSTS_PROXY_DNS resolvem para essa faixa e a busca real sai
+    // pelo proxy; sem isto a foto da oferta nunca baixa e vai so o texto.
+    const permitidos = (process.env.PEGA_HOSTS_PROXY_DNS || "")
+      .split(",")
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean);
+    const hostPermitido = permitidos.some((h) => host === h || host.endsWith(`.${h}`));
+    const dnsFalsoDoProxy = (ip: string) => {
+      const p = ip.split(".").map(Number);
+      return p.length === 4 && p[0] === 198 && (p[1] === 18 || p[1] === 19);
+    };
+    return Boolean(
+      PROXY_SAIDA && hostPermitido && ips.length > 0 && ips.every((r) => dnsFalsoDoProxy(r.address)),
+    );
   } catch {
     return false;
   }
 }
 /** Baixa a foto checando cada redirecionamento. null = nao baixa (manda so o texto). */
-async function baixarImagemSegura(url: string): Promise<Buffer | null> {
+async function baixarImagemSegura(url: string, tentativa = 0): Promise<Buffer | null> {
   let atual = url;
   for (let pulo = 0; pulo <= 5; pulo++) {
     if (!(await urlPublica(atual))) return null;
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 15000);
+    const timer = setTimeout(() => ctrl.abort(), 30000);
     try {
       const r = await fetch(atual, { redirect: "manual", signal: ctrl.signal });
       const local = r.headers.get("location");
@@ -839,12 +941,83 @@ async function baixarImagemSegura(url: string): Promise<Buffer | null> {
       const buf = Buffer.from(await r.arrayBuffer());
       return buf.length > 0 && buf.length <= 8 * 1024 * 1024 ? buf : null;
     } catch {
-      return null;
+      // CDN de imagem pelo proxy as vezes estoura o tempo na 1a tentativa
+      return tentativa === 0 ? baixarImagemSegura(url, 1) : null;
     } finally {
       clearTimeout(timer);
     }
   }
   return null;
+}
+
+/**
+ * Envia a oferta como preview de link (foto grande em cima, texto embaixo),
+ * igual aos grupos de promocoes: sobe a foto como thumbnail de alta qualidade
+ * do preview e manda o texto com linkPreview apontando para o link da oferta.
+ * null = nao deu (quem chama cai para foto + legenda).
+ */
+async function enviarComoPreview(
+  inst: InstanciaWa,
+  jid: string,
+  texto: string,
+  foto: Buffer,
+  imagemUrl: string,
+) {
+  const s = inst.sock;
+  if (!s) return null;
+  const link = texto.match(/https?:\/\/[^\s]+/)?.[0]?.replace(/[)\].,;]+$/, "");
+  if (!link) return null;
+  const preparada = await prepareWAMessageMedia(
+    { image: foto },
+    // thumbnail-link: o WhatsApp descriptografa o preview com essa chave;
+    // como "image" ele nao abre a foto grande e mostra so o borrao.
+    { upload: s.waUploadToServer, mediaUploadTimeoutMs: 60_000, mediaTypeOverride: "thumbnail-link" },
+  );
+  const img = preparada.imageMessage;
+  if (!img?.directPath || !img.mediaKey) return null;
+  const thumb = img.jpegThumbnail
+    ? Buffer.isBuffer(img.jpegThumbnail)
+      ? img.jpegThumbnail
+      : typeof img.jpegThumbnail === "string"
+        ? Buffer.from(img.jpegThumbnail, "base64")
+        : Buffer.from(img.jpegThumbnail)
+    : undefined;
+  let dominio = "";
+  try {
+    dominio = new URL(link).hostname.replace(/^www\./, "");
+  } catch {
+    /* segue sem dominio */
+  }
+  // Mensagem estendida crua com previewType IMAGE (5): pelo sendMessage o
+  // Baileys manda previewType NONE e o WhatsApp nao trata como preview de
+  // link clicavel com foto grande.
+  const messageId = generateMessageID();
+  await comPrazo(
+    s.relayMessage(
+      jid,
+      {
+        extendedTextMessage: {
+          text: texto,
+          matchedText: link,
+          title: dominio,
+          description: "",
+          previewType: 5,
+          jpegThumbnail: thumb,
+          thumbnailDirectPath: img.directPath,
+          thumbnailSha256: img.fileSha256,
+          thumbnailEncSha256: img.fileEncSha256,
+          mediaKey: img.mediaKey,
+          mediaKeyTimestamp: img.mediaKeyTimestamp,
+          thumbnailWidth: img.width,
+          thumbnailHeight: img.height,
+        },
+      },
+      { messageId },
+    ),
+    60_000,
+    "O WhatsApp nao respondeu ao envio em 60s.",
+  );
+  return { key: { id: messageId } };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -1019,20 +1192,49 @@ const server = http.createServer(async (req, res) => {
         : `${destinoRaw.replace(/\D/g, "")}@s.whatsapp.net`;
 
       let sent;
+      // Foto pode vir de URL (loja) ou base64 (reserva espelhada guardada em arquivo);
+      // nos dois casos o formato e o mesmo: preview de link com foto grande.
+      let foto: Buffer | null = null;
       if (imagemBase64) {
         try {
           const limpo = imagemBase64.replace(/^data:image\/\w+;base64,/, "");
           const buf = Buffer.from(limpo, "base64");
-          sent = await enviarComPrazo(inst, jid, { image: buf, caption: texto });
+          foto = buf.length > 0 && buf.length <= 8 * 1024 * 1024 ? buf : null;
+          registrar(inst, foto ? `foto da oferta recebida (${foto.length} bytes)` : "foto da oferta invalida; enviando so texto");
         } catch {
-          sent = await enviarComPrazo(inst, jid, { text: texto });
+          foto = null;
         }
       } else if (imagemUrl && /^https?:\/\//i.test(imagemUrl)) {
+        foto = await baixarImagemSegura(imagemUrl).catch(() => null);
+        registrar(inst, foto ? `foto da oferta baixada (${foto.length} bytes)` : "foto da oferta nao baixou; enviando so texto");
+      }
+      if (foto) {
+        const fotoFinal: Buffer = foto;
         try {
-          const foto = await baixarImagemSegura(imagemUrl);
-          sent = foto
-            ? await enviarComPrazo(inst, jid, { image: foto, caption: texto })
-            : await enviarComPrazo(inst, jid, { text: texto });
+          if (fotoFinal) {
+            // Preview de link com a foto grande; upload de midia as vezes falha e passa na
+            // segunda tentativa. So depois de esgotar preview e foto+legenda cai pra texto.
+            for (let tentativa = 0; tentativa < 2 && !sent; tentativa++) {
+              if (tentativa) await new Promise((r) => setTimeout(r, 3000));
+              sent = await enviarComoPreview(inst, jid, texto, fotoFinal, imagemUrl).catch((e) => {
+                registrar(inst, `preview falhou (${e instanceof Error ? e.message : e}) tentativa ${tentativa + 1}`);
+                return null;
+              });
+            }
+            if (sent) registrar(inst, "oferta enviada como preview de link");
+            else {
+              for (let tentativa = 0; tentativa < 2 && !sent; tentativa++) {
+                if (tentativa) await new Promise((r) => setTimeout(r, 3000));
+                sent = await enviarComPrazo(inst, jid, { image: fotoFinal, caption: texto }).catch((e) => {
+                  registrar(inst, `foto+legenda falhou (${e instanceof Error ? e.message : e}) tentativa ${tentativa + 1}`);
+                  return null;
+                });
+              }
+              if (!sent) sent = await enviarComPrazo(inst, jid, { text: texto });
+            }
+          } else {
+            sent = await enviarComPrazo(inst, jid, { text: texto });
+          }
         } catch {
           sent = await enviarComPrazo(inst, jid, { text: texto });
         }

@@ -14,6 +14,7 @@ import {
   detectarLoja,
   ehLojaOficial,
   extrairHashDedup,
+  chaveProdutoCanonico,
   type LojaDetectada,
 } from "./afiliado";
 import { extrairCupom, extrairPrecos, limparTituloOferta, parsearTextoOferta } from "./parser";
@@ -119,6 +120,31 @@ export function jaExisteRecente(
     .prepare("SELECT id FROM ofertas WHERE hash_dedup = ? LIMIT 1")
     .get(hashDedup) as { id: string } | undefined;
   if (porHash) return true;
+
+  // 1b. Mesmo produto na loja, vindo de outra fonte (hash da fonte difere: pechinchou:123
+  // vs mercadolivre:MLB...). Compara a chave canonica com hash e URLs ja gravados.
+  const canonica = chaveProdutoCanonico(hashDedup, urlOriginal || "");
+  if (canonica) {
+    const idProduto = canonica.split(":")[1];
+    const candidatos = db
+      .prepare(
+        "SELECT hash_dedup, url_original, url_afiliado FROM ofertas WHERE hash_dedup = ? OR url_original LIKE ? OR url_afiliado LIKE ? LIMIT 50"
+      )
+      .all(canonica, `%${idProduto}%`, `%${idProduto}%`) as Array<{
+      hash_dedup: string;
+      url_original: string;
+      url_afiliado: string;
+    }>;
+    if (
+      candidatos.some(
+        (c) =>
+          chaveProdutoCanonico(c.hash_dedup, c.url_original) === canonica ||
+          chaveProdutoCanonico(c.hash_dedup, c.url_afiliado) === canonica
+      )
+    ) {
+      return true;
+    }
+  }
 
   // 2. Mesma URL original exata nunca duplica
   if (urlOriginal && urlOriginal.length > 15 && urlOriginal !== "https://www.promobit.com.br/") {
