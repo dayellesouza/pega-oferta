@@ -15,7 +15,7 @@ export function chaveProdutoCanonico(hashDedup = "", url = ""): string {
   })();
 
   if (host.includes("mercadolivre") || host.includes("mercadolibre")) {
-    const m = u.match(/(MLB-?\d{7,14})/i);
+    const m = u.match(/(MLBU\d{7,14}|MLB-?\d{7,14})/i);
     if (m) return `mercadolivre:${m[1].replace("-", "").toUpperCase()}`;
   }
   if (host.includes("amazon")) {
@@ -31,7 +31,7 @@ export function chaveProdutoCanonico(hashDedup = "", url = ""): string {
     if (m) return `aliexpress:${m[1]}`;
   }
 
-  if (/^(amazon:[A-Z0-9]{10}|mercadolivre:MLB\d{7,14}|shopee:\d+|aliexpress:\d+)$/.test(hashDedup || "")) {
+  if (/^(amazon:[A-Z0-9]{10}|mercadolivre:MLBU?\d{7,14}|shopee:\d+|aliexpress:\d+)$/.test(hashDedup || "")) {
     return hashDedup;
   }
   return "";

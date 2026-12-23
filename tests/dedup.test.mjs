@@ -11,6 +11,11 @@ test("mesmo produto de fontes diferentes tem a mesma chave canonica", () => {
   assert.equal(chaveProdutoCanonico("pechinchou:162957", urlMl), "mercadolivre:MLB63738371");
   assert.equal(chaveProdutoCanonico("mercadolivre:MLB63738371", urlMl), "mercadolivre:MLB63738371");
   assert.equal(chaveProdutoCanonico("mercadolivre:MLB63738371", ""), "mercadolivre:MLB63738371");
+  assert.equal(
+    chaveProdutoCanonico("pechinchou:200001", "https://www.mercadolivre.com.br/jogo-de-lencol-casal/up/MLBU3419246078"),
+    "mercadolivre:MLBU3419246078"
+  );
+  assert.equal(chaveProdutoCanonico("mercadolivre:MLBU3419246078", ""), "mercadolivre:MLBU3419246078");
 });
 
 test("amazon e shopee tambem canonizam pelo id do produto", () => {
