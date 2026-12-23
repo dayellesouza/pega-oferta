@@ -10,6 +10,17 @@
 <p align="center">Grupo de ofertas no piloto automático: garimpa, troca o link pela sua tag e dispara no WhatsApp.</p>
 
 
+## 🎯 Vitrine do Mercado Livre e cashback (v1.4.2)
+
+- 🎯 **Link que abre a vitrine de um afiliado do Mercado Livre agora vira o produto certo.** O pega às vezes pegava um produto do carrossel de recomendados no lugar do que o link divulgava. Agora só vale o produto em destaque.
+  - Endereço de produto no formato novo do ML (`/up/MLBU...`) também é reconhecido.
+  - Se a vitrine não disser qual é o produto, a oferta fica segurada, nunca sai com o produto errado.
+- 💰 **Cashback não vira mais o preço**: "Fone R$ 99,90 com R$ 10 de cashback" saía por R$ 10,00. Agora sai R$ 99,90.
+- 🧪 Os dois casos ganharam testes: `npm test`.
+
+Para atualizar: `git pull`, `npm install` e reinicie o `npm run tudo`.
+
+
 ## 📸 Foto do produto, WhatsApp sempre conectado e preço com frete (v1.4.1)
 
 - 📸 **Oferta de canal do Telegram e de grupo do WhatsApp sai com a foto do produto**, não mais com a arte ou o logo do grupo. A foto vem da página do produto na loja:
@@ -268,7 +279,7 @@ Valeu ao [@eduardomrigo](https://x.com/eduardomrigo) pelo toque.
 
 O Pega Oferta é grátis para sempre. O pedágio é outro, e não custa nada:
 
-1. Seguir o **[@mongarde_](https://x.com/mongarde_)** no X.
+1. Seguir o **[@mongarde](https://x.com/mongarde)** no X.
 2. Cadastrar o seu projeto no ranking do **[mamaevireidev.com.br](https://mamaevireidev.com.br)**.
 3. Dar uma força ao **[Clara Finance](https://github.com/cesaroeduardo/clara-finance?utm_source=mamaevireidev&utm_medium=ranking&utm_campaign=clara-finance&mvd_cid=zVTQdltE9CLQS7Yf)**, projeto de um amigo (uma estrela já ajuda).
 4. Seguir o **[@joaoedicao](https://x.com/joaoedicao)** no X.
@@ -436,9 +447,9 @@ scripts/tudo.mjs    sobe tudo junto + coletor de 20s + piloto
 
 Ao usar o pega-oferta você aceita os **[Termos de uso](TERMOS.md)**. O resumo: o software roda na **sua** máquina e o autor não tem acesso a ela. **Cada um é responsável pelo próprio grupo**: o que divulga, as regras dos programas de afiliados e das plataformas (inclusive o risco de banimento no WhatsApp), a LGPD e os termos dos sites de terceiros que ligar como fonte. O painel pede o aceite na criação da conta e de novo a cada versão nova dos termos.
 
-O pega-oferta não tem parceria com nenhuma loja, agregador ou plataforma citada. Se você é dono de um site usado como fonte e não quer que ele apareça, abra uma issue ou fale com o [@mongarde_](https://x.com/mongarde_) que a fonte sai do projeto.
+O pega-oferta não tem parceria com nenhuma loja, agregador ou plataforma citada. Se você é dono de um site usado como fonte e não quer que ele apareça, abra uma issue ou fale com o [@mongarde](https://x.com/mongarde) que a fonte sai do projeto.
 
-MIT. Use, mude, venda o seu grupo com ele. Só não esquece de seguir o [@mongarde_](https://x.com/mongarde_).
+MIT. Use, mude, venda o seu grupo com ele. Só não esquece de seguir o [@mongarde](https://x.com/mongarde).
 
 ## Bugs e PRs
 
